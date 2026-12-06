@@ -1,0 +1,36 @@
+From 96a8c731fb82cc9055c990df5d988d86a3e68c56 Mon Sep 17 00:00:00 2001
+From: Backport <backport@local>
+Date: Sun, 6 Dec 2026 14:23:22 +0800
+Subject: [PATCH] UPSTREAM: bpf: Allow helper bpf_get_[ns_]current_pid_tgid()
+ for all prog types
+
+Backport of upstream eb166e522c77699fc19bfa705652327a1e51a117 to 5.10.
+On 5.10, bpf_get_current_pid_tgid() is already allowed in tracing,
+cgroup and sk_msg progs while bpf_get_ns_current_pid_tgid() is only
+allowed in tracing progs. Add both to bpf_base_func_proto() so they
+are available to all prog types, matching upstream intent.
+
+(cherry picked from commit eb166e522c77699fc19bfa705652327a1e51a117)
+Signed-off-by: Backport <backport@local>
+---
+ kernel/bpf/helpers.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/kernel/bpf/helpers.c b/kernel/bpf/helpers.c
+index 31e3a54..2a8a4f4 100644
+--- a/kernel/bpf/helpers.c
++++ b/kernel/bpf/helpers.c
+@@ -713,6 +713,10 @@ bpf_base_func_proto(enum bpf_func_id func_id)
+ 		return &bpf_ringbuf_discard_proto;
+ 	case BPF_FUNC_ringbuf_query:
+ 		return &bpf_ringbuf_query_proto;
++	case BPF_FUNC_get_current_pid_tgid:
++		return &bpf_get_current_pid_tgid_proto;
++	case BPF_FUNC_get_ns_current_pid_tgid:
++		return &bpf_get_ns_current_pid_tgid_proto;
+ 	default:
+ 		break;
+ 	}
+-- 
+2.55.0.windows.3
+

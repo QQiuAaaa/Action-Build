@@ -1,0 +1,178 @@
+From 0ce428e4729ec8def38b868aa8e981c00394a549 Mon Sep 17 00:00:00 2001
+From: Backport <backport@local>
+Date: Sun, 6 Dec 2026 14:36:19 +0800
+Subject: [PATCH] BACKPORT: bpf: Move getsockopt retval to struct
+ bpf_cg_run_ctx
+
+5.10 adaptation of upstream c4dcfdd406aa2167396ac215e351e5e4dfd7efe3.
+Store the cgroup hook retval in bpf_cg_run_ctx (published via
+current->bpf_ctx) instead of struct bpf_sockopt_kern.retval, so that
+bpf_get_retval()/bpf_set_retval() can access it uniformly. Rewrites
+sockopt ctx->retval verifier access to go through current->bpf_ctx.
+Remove the old restriction that getsockopt filters may only set retval
+to 0.
+
+(cherry picked from commit c4dcfdd406aa2167396ac215e351e5e4dfd7efe3)
+Signed-off-by: Backport <backport@local>
+---
+ include/linux/bpf.h    | 30 ++++++-----------------
+ include/linux/filter.h |  5 +++-
+ kernel/bpf/cgroup.c    | 54 +++++++++++++++++++++++++++++-------------
+ 3 files changed, 48 insertions(+), 41 deletions(-)
+
+diff --git a/include/linux/bpf.h b/include/linux/bpf.h
+index 2f621a6..1435d6e 100644
+--- a/include/linux/bpf.h
++++ b/include/linux/bpf.h
+@@ -1164,31 +1164,15 @@ _out:							\
+  */
+ #define BPF_PROG_CGROUP_INET_EGRESS_RUN_ARRAY(array, ctx, func)		\
+ 	({						\
+-		struct bpf_prog_array_item *_item;	\
+-		struct bpf_prog *_prog;			\
+-		struct bpf_prog_array *_array;		\
+-		u32 ret;				\
+-		u32 _ret = 1;				\
+-		u32 _cn = 0;				\
+-		migrate_disable();			\
+-		rcu_read_lock();			\
+-		_array = rcu_dereference(array);	\
+-		_item = &_array->items[0];		\
+-		while ((_prog = READ_ONCE(_item->prog))) {		\
+-			if (unlikely(bpf_cgroup_storage_set(_item->cgroup_storage)))	\
+-				break;			\
+-			ret = func(_prog, ctx);		\
+-			bpf_cgroup_storage_unset();	\
+-			_ret &= (ret & 1);		\
+-			_cn |= (ret & 2);		\
+-			_item++;			\
+-		}					\
+-		rcu_read_unlock();			\
+-		migrate_enable();			\
+-		if (_ret)				\
++		u32 _flags = 0;				\
++		bool _cn;				\
++		int _ret;				\
++		_ret = BPF_PROG_RUN_ARRAY_CG_FLAGS(array, ctx, func, &_flags, 0); \
++		_cn = _flags & BPF_RET_SET_CN;		\
++		if (!_ret)				\
+ 			_ret = (_cn ? NET_XMIT_CN : NET_XMIT_SUCCESS);	\
+ 		else					\
+-			_ret = (_cn ? NET_XMIT_DROP : -EPERM);		\
++			_ret = (_cn ? NET_XMIT_DROP : _ret);		\
+ 		_ret;					\
+ 	})
+ 
+diff --git a/include/linux/filter.h b/include/linux/filter.h
+index 840b2a0..c5db99b 100644
+--- a/include/linux/filter.h
++++ b/include/linux/filter.h
+@@ -1306,7 +1306,10 @@ struct bpf_sockopt_kern {
+ 	s32		level;
+ 	s32		optname;
+ 	s32		optlen;
+-	s32		retval;
++	/* for retval in struct bpf_cg_run_ctx */
++	struct task_struct *current_task;
++	/* Temporary "register" for indirect stores to retval. */
++	u64		tmp_reg;
+ };
+ 
+ int copy_bpf_fprog_from_user(struct sock_fprog *dst, sockptr_t src, int len);
+diff --git a/kernel/bpf/cgroup.c b/kernel/bpf/cgroup.c
+index 8640568..96fd3cb 100644
+--- a/kernel/bpf/cgroup.c
++++ b/kernel/bpf/cgroup.c
+@@ -1459,7 +1459,7 @@ int __cgroup_bpf_run_filter_getsockopt(struct sock *sk, int level,
+ 		.sk = sk,
+ 		.level = level,
+ 		.optname = optname,
+-		.retval = retval,
++		.current_task = current,
+ 	};
+ 	int ret;
+ 
+@@ -1507,7 +1507,7 @@ int __cgroup_bpf_run_filter_getsockopt(struct sock *sk, int level,
+ 				    &ctx, BPF_PROG_RUN, retval);
+ 	release_sock(sk);
+ 
+-	if (ret)
++	if (ret < 0)
+ 		goto out;
+ 
+ 	if (optval && (ctx.optlen > max_optlen || ctx.optlen < 0)) {
+@@ -1515,14 +1515,6 @@ int __cgroup_bpf_run_filter_getsockopt(struct sock *sk, int level,
+ 		goto out;
+ 	}
+ 
+-	/* BPF programs only allowed to set retval to 0, not some
+-	 * arbitrary value.
+-	 */
+-	if (ctx.retval != 0 && ctx.retval != retval) {
+-		ret = -EFAULT;
+-		goto out;
+-	}
+-
+ 	if (ctx.optlen != 0) {
+ 		if (optval && copy_to_user(optval, ctx.optval, ctx.optlen)) {
+ 			ret = -EFAULT;
+@@ -1534,8 +1526,6 @@ int __cgroup_bpf_run_filter_getsockopt(struct sock *sk, int level,
+ 		}
+ 	}
+ 
+-	ret = ctx.retval;
+-
+ out:
+ 	sockopt_free_buf(&ctx);
+ 	return ret;
+@@ -1925,12 +1915,42 @@ static u32 cg_sockopt_convert_ctx_access(enum bpf_access_type type,
+ 		else
+ 			*insn++ = CG_SOCKOPT_ACCESS_FIELD(BPF_LDX_MEM, optlen);
+ 		break;
+-	case offsetof(struct bpf_sockopt, retval):
+-		if (type == BPF_WRITE)
+-			*insn++ = CG_SOCKOPT_ACCESS_FIELD(BPF_STX_MEM, retval);
+-		else
+-			*insn++ = CG_SOCKOPT_ACCESS_FIELD(BPF_LDX_MEM, retval);
++	case offsetof(struct bpf_sockopt, retval): {
++		BUILD_BUG_ON(offsetof(struct bpf_cg_run_ctx, run_ctx) != 0);
++
++		if (type == BPF_WRITE) {
++			int treg = BPF_REG_9;
++
++			if (si->src_reg == treg || si->dst_reg == treg)
++				--treg;
++			if (si->src_reg == treg || si->dst_reg == treg)
++				--treg;
++			*insn++ = BPF_STX_MEM(BPF_DW, si->dst_reg, treg,
++					      offsetof(struct bpf_sockopt_kern, tmp_reg));
++			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sockopt_kern, current_task),
++					      treg, si->dst_reg,
++					      offsetof(struct bpf_sockopt_kern, current_task));
++			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct task_struct, bpf_ctx),
++					      treg, treg,
++					      offsetof(struct task_struct, bpf_ctx));
++			*insn++ = BPF_STX_MEM(BPF_FIELD_SIZEOF(struct bpf_cg_run_ctx, retval),
++					      treg, si->src_reg,
++					      offsetof(struct bpf_cg_run_ctx, retval));
++			*insn++ = BPF_LDX_MEM(BPF_DW, treg, si->dst_reg,
++					      offsetof(struct bpf_sockopt_kern, tmp_reg));
++		} else {
++			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_sockopt_kern, current_task),
++					      si->dst_reg, si->src_reg,
++					      offsetof(struct bpf_sockopt_kern, current_task));
++			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct task_struct, bpf_ctx),
++					      si->dst_reg, si->dst_reg,
++					      offsetof(struct task_struct, bpf_ctx));
++			*insn++ = BPF_LDX_MEM(BPF_FIELD_SIZEOF(struct bpf_cg_run_ctx, retval),
++					      si->dst_reg, si->dst_reg,
++					      offsetof(struct bpf_cg_run_ctx, retval));
++		}
+ 		break;
++	}
+ 	case offsetof(struct bpf_sockopt, optval):
+ 		*insn++ = CG_SOCKOPT_ACCESS_FIELD(BPF_LDX_MEM, optval);
+ 		break;
+-- 
+2.55.0.windows.3
+

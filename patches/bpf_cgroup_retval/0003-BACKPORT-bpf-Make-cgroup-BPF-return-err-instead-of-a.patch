@@ -1,0 +1,167 @@
+From 7d20234f075e0303d07ce6cf774c2fe566cad5fc Mon Sep 17 00:00:00 2001
+From: Backport <backport@local>
+Date: Sun, 6 Dec 2026 14:35:11 +0800
+Subject: [PATCH] BACKPORT: bpf: Make cgroup BPF return -err instead of allow
+ boolean
+
+5.10 adaptation of upstream f10d059661968b01ef61a8b516775f95a18ab8ae.
+Convert all __cgroup_bpf_run_filter_* call sites to the new
+BPF_PROG_RUN_ARRAY_CG macro which returns 0/-errno directly; drop the
+local 'ret == 1 ? 0 : -EPERM' conversions. device_cgroup now propagates
+the actual error code from the cgroup BPF program.
+
+(cherry picked from commit f10d059661968b01ef61a8b516775f95a18ab8ae)
+Signed-off-by: Backport <backport@local>
+---
+ kernel/bpf/cgroup.c      | 50 ++++++++++++++++++----------------------
+ security/device_cgroup.c |  2 +-
+ 2 files changed, 23 insertions(+), 29 deletions(-)
+
+diff --git a/kernel/bpf/cgroup.c b/kernel/bpf/cgroup.c
+index d3593a5..8640568 100644
+--- a/kernel/bpf/cgroup.c
++++ b/kernel/bpf/cgroup.c
+@@ -1064,9 +1064,8 @@ int __cgroup_bpf_run_filter_skb(struct sock *sk,
+ 		ret = BPF_PROG_CGROUP_INET_EGRESS_RUN_ARRAY(
+ 			cgrp->bpf.effective[type], skb, __bpf_prog_run_save_cb);
+ 	} else {
+-		ret = BPF_PROG_RUN_ARRAY(cgrp->bpf.effective[type], skb,
+-					  __bpf_prog_run_save_cb);
+-		ret = (ret == 1 ? 0 : -EPERM);
++		ret = BPF_PROG_RUN_ARRAY_CG(cgrp->bpf.effective[type], skb,
++					    __bpf_prog_run_save_cb, 0);
+ 	}
+ 	bpf_restore_data_end(skb, saved_data_end);
+ 	__skb_pull(skb, offset);
+@@ -1095,8 +1094,8 @@ int __cgroup_bpf_run_filter_sk(struct sock *sk,
+ 	struct cgroup *cgrp = sock_cgroup_ptr(&sk->sk_cgrp_data);
+ 	int ret;
+ 
+-	ret = BPF_PROG_RUN_ARRAY(cgrp->bpf.effective[type], sk, BPF_PROG_RUN);
+-	return ret == 1 ? 0 : -EPERM;
++	return BPF_PROG_RUN_ARRAY_CG(cgrp->bpf.effective[type], sk,
++				     BPF_PROG_RUN, 0);
+ }
+ EXPORT_SYMBOL(__cgroup_bpf_run_filter_sk);
+ 
+@@ -1139,9 +1138,8 @@ int __cgroup_bpf_run_filter_sock_addr(struct sock *sk,
+ 	}
+ 
+ 	cgrp = sock_cgroup_ptr(&sk->sk_cgrp_data);
+-	ret = BPF_PROG_RUN_ARRAY(cgrp->bpf.effective[type], &ctx, BPF_PROG_RUN);
+-
+-	return ret == 1 ? 0 : -EPERM;
++	return BPF_PROG_RUN_ARRAY_CG(cgrp->bpf.effective[type], &ctx,
++				     BPF_PROG_RUN, 0);
+ }
+ EXPORT_SYMBOL(__cgroup_bpf_run_filter_sock_addr);
+ 
+@@ -1168,9 +1166,8 @@ int __cgroup_bpf_run_filter_sock_ops(struct sock *sk,
+ 	struct cgroup *cgrp = sock_cgroup_ptr(&sk->sk_cgrp_data);
+ 	int ret;
+ 
+-	ret = BPF_PROG_RUN_ARRAY(cgrp->bpf.effective[type], sock_ops,
+-				 BPF_PROG_RUN);
+-	return ret == 1 ? 0 : -EPERM;
++	return BPF_PROG_RUN_ARRAY_CG(cgrp->bpf.effective[type], sock_ops,
++				     BPF_PROG_RUN, 0);
+ }
+ EXPORT_SYMBOL(__cgroup_bpf_run_filter_sock_ops);
+ 
+@@ -1183,15 +1180,15 @@ int __cgroup_bpf_check_dev_permission(short dev_type, u32 major, u32 minor,
+ 		.major = major,
+ 		.minor = minor,
+ 	};
+-	int allow = 1;
++	int ret;
+ 
+ 	rcu_read_lock();
+ 	cgrp = task_dfl_cgroup(current);
+-	allow = BPF_PROG_RUN_ARRAY(cgrp->bpf.effective[type], &ctx,
+-				   BPF_PROG_RUN);
++	ret = BPF_PROG_RUN_ARRAY_CG(cgrp->bpf.effective[type], &ctx,
++				    BPF_PROG_RUN, 0);
+ 	rcu_read_unlock();
+ 
+-	return !allow;
++	return ret;
+ }
+ 
+ static const struct bpf_func_proto *
+@@ -1319,12 +1316,13 @@ int __cgroup_bpf_run_filter_sysctl(struct ctl_table_header *head,
+ 
+ 	rcu_read_lock();
+ 	cgrp = task_dfl_cgroup(current);
+-	ret = BPF_PROG_RUN_ARRAY(cgrp->bpf.effective[type], &ctx, BPF_PROG_RUN);
++	ret = BPF_PROG_RUN_ARRAY_CG(cgrp->bpf.effective[type], &ctx,
++				    BPF_PROG_RUN, 0);
+ 	rcu_read_unlock();
+ 
+ 	kfree(ctx.cur_val);
+ 
+-	if (ret == 1 && ctx.new_updated) {
++	if (!ret && ctx.new_updated) {
+ 		kfree(*buf);
+ 		*buf = ctx.new_val;
+ 		*pcount = ctx.new_len;
+@@ -1332,7 +1330,7 @@ int __cgroup_bpf_run_filter_sysctl(struct ctl_table_header *head,
+ 		kfree(ctx.new_val);
+ 	}
+ 
+-	return ret == 1 ? 0 : -EPERM;
++	return ret;
+ }
+ 
+ #ifdef CONFIG_NET
+@@ -1414,14 +1412,12 @@ int __cgroup_bpf_run_filter_setsockopt(struct sock *sk, int *level,
+ 	}
+ 
+ 	lock_sock(sk);
+-	ret = BPF_PROG_RUN_ARRAY(cgrp->bpf.effective[BPF_CGROUP_SETSOCKOPT],
+-				 &ctx, BPF_PROG_RUN);
++	ret = BPF_PROG_RUN_ARRAY_CG(cgrp->bpf.effective[BPF_CGROUP_SETSOCKOPT],
++				    &ctx, BPF_PROG_RUN, 0);
+ 	release_sock(sk);
+ 
+-	if (!ret) {
+-		ret = -EPERM;
++	if (ret)
+ 		goto out;
+-	}
+ 
+ 	if (ctx.optlen == -1) {
+ 		/* optlen set to -1, bypass kernel */
+@@ -1507,14 +1503,12 @@ int __cgroup_bpf_run_filter_getsockopt(struct sock *sk, int level,
+ 	}
+ 
+ 	lock_sock(sk);
+-	ret = BPF_PROG_RUN_ARRAY(cgrp->bpf.effective[BPF_CGROUP_GETSOCKOPT],
+-				 &ctx, BPF_PROG_RUN);
++	ret = BPF_PROG_RUN_ARRAY_CG(cgrp->bpf.effective[BPF_CGROUP_GETSOCKOPT],
++				    &ctx, BPF_PROG_RUN, retval);
+ 	release_sock(sk);
+ 
+-	if (!ret) {
+-		ret = -EPERM;
++	if (ret)
+ 		goto out;
+-	}
+ 
+ 	if (optval && (ctx.optlen > max_optlen || ctx.optlen < 0)) {
+ 		ret = -EFAULT;
+diff --git a/security/device_cgroup.c b/security/device_cgroup.c
+index fe5cb76..2b82cb6 100644
+--- a/security/device_cgroup.c
++++ b/security/device_cgroup.c
+@@ -862,7 +862,7 @@ int devcgroup_check_permission(short type, u32 major, u32 minor, short access)
+ 	int rc = BPF_CGROUP_RUN_PROG_DEVICE_CGROUP(type, major, minor, access);
+ 
+ 	if (rc)
+-		return -EPERM;
++		return rc;
+ 
+ 	#ifdef CONFIG_CGROUP_DEVICE
+ 	return devcgroup_legacy_check_permission(type, major, minor, access);
+-- 
+2.55.0.windows.3
+

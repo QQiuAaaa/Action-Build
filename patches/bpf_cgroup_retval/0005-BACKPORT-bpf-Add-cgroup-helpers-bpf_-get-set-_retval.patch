@@ -1,0 +1,146 @@
+From afa356f8bc453112c06daf17a593b4a106c9fc9c Mon Sep 17 00:00:00 2001
+From: Backport <backport@local>
+Date: Sun, 6 Dec 2026 14:37:04 +0800
+Subject: [PATCH] BACKPORT: bpf: Add cgroup helpers bpf_{get,set}_retval
+
+5.10 adaptation of upstream b44123b4a3dcad4664d3a0f72c011ffd4c9c4d93.
+Add bpf_get_retval()/bpf_set_retval() helpers that read/write the
+retval stored in bpf_cg_run_ctx, registered in cgroup_base_func_proto().
+Helper IDs appended to the 5.10 UAPI mapper tail (after redirect_peer)
+as 180/181, with both kernel and tools UAPI headers in sync.
+
+(cherry picked from commit b44123b4a3dcad4664d3a0f72c011ffd4c9c4d93)
+Signed-off-by: Backport <backport@local>
+---
+ include/uapi/linux/bpf.h       | 18 ++++++++++++++++++
+ kernel/bpf/cgroup.c            | 34 ++++++++++++++++++++++++++++++++++
+ tools/include/uapi/linux/bpf.h | 18 ++++++++++++++++++
+ 3 files changed, 70 insertions(+)
+
+diff --git a/include/uapi/linux/bpf.h b/include/uapi/linux/bpf.h
+index 29cc0eb..6935cfb 100644
+--- a/include/uapi/linux/bpf.h
++++ b/include/uapi/linux/bpf.h
+@@ -3747,6 +3747,22 @@ union bpf_attr {
+  * 	Return
+  * 		The helper returns **TC_ACT_REDIRECT** on success or
+  * 		**TC_ACT_SHOT** on error.
++ *
++ * int bpf_get_retval(void)
++ * 	Description
++ * 		Get the syscall's return value that will be returned to userspace.
++ *
++ * 		This helper is currently supported by cgroup programs only.
++ * 	Return
++ * 		The syscall's return value.
++ *
++ * int bpf_set_retval(int retval)
++ * 	Description
++ * 		Set the syscall's return value that will be returned to userspace.
++ *
++ * 		This helper is currently supported by cgroup programs only.
++ * 	Return
++ * 		0 on success, or a negative error in case of failure.
+  */
+ #define __BPF_FUNC_MAPPER(FN)		\
+ 	FN(unspec),			\
+@@ -3905,6 +3921,8 @@ union bpf_attr {
+ 	FN(per_cpu_ptr),		\
+ 	FN(this_cpu_ptr),		\
+ 	FN(redirect_peer),		\
++	FN(get_retval),			\
++	FN(set_retval),			\
+ 	/* */
+ 
+ /* integer value in 'imm' field of BPF_CALL instruction selects which helper
+diff --git a/kernel/bpf/cgroup.c b/kernel/bpf/cgroup.c
+index 96fd3cb..f9832c2 100644
+--- a/kernel/bpf/cgroup.c
++++ b/kernel/bpf/cgroup.c
+@@ -1191,6 +1191,36 @@ int __cgroup_bpf_check_dev_permission(short dev_type, u32 major, u32 minor,
+ 	return ret;
+ }
+ 
++BPF_CALL_0(bpf_get_retval)
++{
++	struct bpf_cg_run_ctx *ctx = container_of(current->bpf_ctx,
++						 struct bpf_cg_run_ctx, run_ctx);
++
++	return ctx->retval;
++}
++
++static const struct bpf_func_proto bpf_get_retval_proto = {
++	.func		= bpf_get_retval,
++	.gpl_only	= false,
++	.ret_type	= RET_INTEGER,
++};
++
++BPF_CALL_1(bpf_set_retval, int, retval)
++{
++	struct bpf_cg_run_ctx *ctx = container_of(current->bpf_ctx,
++						 struct bpf_cg_run_ctx, run_ctx);
++
++	ctx->retval = retval;
++	return 0;
++}
++
++static const struct bpf_func_proto bpf_set_retval_proto = {
++	.func		= bpf_set_retval,
++	.gpl_only	= false,
++	.ret_type	= RET_INTEGER,
++	.arg1_type	= ARG_ANYTHING,
++};
++
+ static const struct bpf_func_proto *
+ cgroup_base_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
+ {
+@@ -1203,6 +1233,10 @@ cgroup_base_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)
+ 		return &bpf_get_current_cgroup_id_proto;
+ 	case BPF_FUNC_perf_event_output:
+ 		return &bpf_event_output_data_proto;
++	case BPF_FUNC_get_retval:
++		return &bpf_get_retval_proto;
++	case BPF_FUNC_set_retval:
++		return &bpf_set_retval_proto;
+ 	default:
+ 		return bpf_base_func_proto(func_id);
+ 	}
+diff --git a/tools/include/uapi/linux/bpf.h b/tools/include/uapi/linux/bpf.h
+index 63ea5bc..1f1041a 100644
+--- a/tools/include/uapi/linux/bpf.h
++++ b/tools/include/uapi/linux/bpf.h
+@@ -3747,6 +3747,22 @@ union bpf_attr {
+  * 	Return
+  * 		The helper returns **TC_ACT_REDIRECT** on success or
+  * 		**TC_ACT_SHOT** on error.
++ *
++ * int bpf_get_retval(void)
++ * 	Description
++ * 		Get the syscall's return value that will be returned to userspace.
++ *
++ * 		This helper is currently supported by cgroup programs only.
++ * 	Return
++ * 		The syscall's return value.
++ *
++ * int bpf_set_retval(int retval)
++ * 	Description
++ * 		Set the syscall's return value that will be returned to userspace.
++ *
++ * 		This helper is currently supported by cgroup programs only.
++ * 	Return
++ * 		0 on success, or a negative error in case of failure.
+  */
+ #define __BPF_FUNC_MAPPER(FN)		\
+ 	FN(unspec),			\
+@@ -3905,6 +3921,8 @@ union bpf_attr {
+ 	FN(per_cpu_ptr),		\
+ 	FN(this_cpu_ptr),		\
+ 	FN(redirect_peer),		\
++	FN(get_retval),			\
++	FN(set_retval),			\
+ 	/* */
+ 
+ /* integer value in 'imm' field of BPF_CALL instruction selects which helper
+-- 
+2.55.0.windows.3
+
